@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+const fs = require('fs'), path = require('path'), os = require('os'), { spawnSync } = require('child_process')
+
+// 2026-10-08: delegate task to GPT (codex exec) with optional write and files
+const args = process.argv.slice(2)
+let write = false, dir = process.cwd(), account = ''
+const pos = []
+// 2026-10-08: reject invalid options and preserve all file arguments after the task.
+let invalid = false
+for (let i = 0; i < args.length; i++) {
+  if (pos.length) pos.push(args[i])
+  else if (args[i] === '--write') write = true
+  else if (args[i] === '--account') {
+    account = args[++i]
+    if (!account || account.startsWith('--')) {
+      invalid = true
+      break
+    }
+  }
+  else if (args[i] === '--dir') {
+    dir = args[++i]
+    if (!dir || dir.startsWith('--')) {
+      invalid = true
+      break
+    }
+  } else if (args[i].startsWith('-')) {
+    invalid = true
+    break
+  } else pos.push(args[i])
+}
+const [task, ...files] = pos
+if (invalid || !task) {
+  console.error('Usage: ask-gpt [--write] [--account NAME] [--dir DIR] "<task>" [file ...]')
+  process.exit(2)
+}
+
+// 2026-10-08: cwd and codex -C must resolve to the same directory.
+dir = path.resolve(dir)
+let prompt = `${task}\nYou may use shell commands to read files.`
+if (files.length) {
+  prompt += '\n\nRead these files (paths, do not ask for their content):\n' + files.map(f => `- ${path.resolve(f)}`).join('\n')
+}
+
+// 2026-11-20: Codex usage breaker (Dispatcher/breaker.mjs). Exit 3 means refused.
+{
+  const b = spawnSync('node', [path.join(os.homedir(), 'Downloads/Projects/Dispatcher/breaker.mjs'), 'check'], { encoding: 'utf8' })
+  if (b.status === 3) { console.error((b.stdout || '').trim()); process.exit(3) }
+}
+
+const tmpFile = path.join(os.tmpdir(), `ask-gpt-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}.txt`)
+const gptArgs = ['exec', '--skip-git-repo-check', '-s', write ? 'workspace-write' : 'read-only', '-C', dir, '-o', tmpFile, prompt]
+const start = Date.now()
+const res = spawnSync('codex', gptArgs, { cwd: dir, env: account && account !== 'default' ? { ...process.env, CODEX_HOME: path.join(os.homedir(), '.codex-' + account) } : process.env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 25 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 })
+const ms = Date.now() - start
+
+let answer = ''
+// 2026-10-08: an unreadable answer still uses the logged no-answer failure path.
+try {
+  if (fs.existsSync(tmpFile)) answer = fs.readFileSync(tmpFile, 'utf8').trim()
+} catch {} finally {
+  try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile) } catch {}
+}
+
+// 2026-10-08: a signal exit has null status and must remain a failure in the log too.
+const status = res.status
+const log = process.env.AGENT_ROUTER_LOG || '~/.claude/mods/agent-router/decisions.jsonl'
+try {
+  fs.mkdirSync(path.dirname(log), { recursive: true })
+  fs.appendFileSync(log, JSON.stringify({ at: new Date().toISOString(), part: 'delegate', name: 'gpt', account: account || 'default', write, ms, chars: answer.length, exitCode: status, files: files.length, task: task.slice(0, 200) }) + '\n')
+} catch {}
+
+if (status !== 0 || !answer) {
+  const err = (res.stderr || (res.error ? res.error.message : '')).slice(-500)
+  console.error(`(gpt failed, exit ${status}) ${err}`.trimEnd())
+  process.exit(1)
+}
+console.log(answer)

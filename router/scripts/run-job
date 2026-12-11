@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+const fs = require('fs'), path = require('path'), { spawn } = require('child_process')
+// 2026-10-09: detach one worker and return immediately to the hook.
+const recordFile = path.resolve(process.argv[2])
+if (process.argv[3] !== '--worker') {
+  const worker = spawn(process.execPath, [__filename, recordFile, '--worker'], { detached: true, stdio: 'ignore' })
+  worker.on('error', () => process.exit(1))
+  worker.on('spawn', () => { worker.unref() })
+} else {
+  void run()
+}
+// 2026-10-09: plain node loads the same pure TypeScript functions used by hooks.
+async function run() {
+  const { jobPrompt, isRefusal } = await import('../hooks/jobs.ts')
+  const job = JSON.parse(fs.readFileSync(recordFile, 'utf8'))
+  const base = recordFile.replace(/\.json$/, '')
+  fs.writeFileSync(base + '.pid', String(process.pid))
+  const started = Date.now()
+  const prompt = jobPrompt(job.provider, job.prompt, job.inputs)
+  // 2026-10-09: Spec 03b - resume session uses dedicated provider resume command.
+  const argv = job.resumeSession
+    ? job.provider === 'gpt'
+      ? ['codex', 'exec', 'resume', '--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'features.apps=false', '-o', base + '.answer.txt', job.resumeSession, prompt]
+      : ['agy', '--conversation', job.resumeSession, '--mode', 'accept-edits', '--print-timeout', '1500s', '--output-format', 'json', '-p', prompt]
+    : job.provider === 'gpt'
+      ? ['codex', 'exec', '--skip-git-repo-check', '--json', '-s', 'workspace-write', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'features.apps=false', '-C', job.folder, '-o', base + '.answer.txt', prompt]
+      : ['agy', '--mode', 'accept-edits', '--print-timeout', '1500s', '--output-format', 'json', '-p', prompt]
+  let stdout = '', stderr = '', exitCode = null, reason, providerSession = job.resumeSession, usage, answer = ''
+  let child, timer
+  // 2026-10-09: the detached worker and provider share a killable process group.
+  const stop = () => { try { process.kill(-process.pid, 'SIGKILL') } catch {} }
+  process.on('SIGTERM', stop)
+  await new Promise(resolve => {
+    try {
+      child = spawn(argv[0], argv.slice(1), { cwd: job.folder, stdio: ['ignore', 'pipe', 'pipe'] })
+      child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-8 * 1024 * 1024) })
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-1024 * 1024) })
+      child.on('error', () => { reason = 'provider launch failed'; resolve() })
+      child.on('close', code => { exitCode = code; resolve() })
+      timer = setTimeout(() => {
+        reason = 'timeout'
+        // 2026-10-09: ignore our own TERM so the worker can publish its timeout result.
+        process.removeListener('SIGTERM', stop)
+        process.on('SIGTERM', () => {})
+        try { process.kill(-process.pid, 'SIGTERM') } catch {}
+        resolve()
+      }, 25 * 60 * 1000)
+    } catch { reason = 'provider launch failed'; resolve() }
+  })
+  clearTimeout(timer)
+  // 2026-10-09: decode provider envelopes without ever treating diagnostics as answers.
+  try {
+    if (job.provider === 'gpt') {
+      try { answer = fs.readFileSync(base + '.answer.txt', 'utf8').trim() } catch {}
+      for (const line of stdout.split('\n')) {
+        try {
+          const item = JSON.parse(line)
+          if (item.type === 'thread.started') providerSession = item.thread_id
+          if (item.type === 'turn.completed') usage = item.usage
+        } catch {}
+      }
+    } else {
+      const result = JSON.parse(stdout)
+      answer = String(result.response ?? '').trim()
+      providerSession = result.conversation_id ?? job.resumeSession
+      usage = result.usage
+      if (result.status !== 'SUCCESS') reason ||= 'provider status not SUCCESS'
+    }
+  } catch { reason ||= 'invalid provider response' }
+  if (exitCode !== 0) reason ||= 'exit ' + exitCode
+  if (/jetski: no output produced/i.test(stdout + stderr + answer)) reason ||= 'jetski: no output produced'
+  if (!answer) reason ||= 'empty answer'
+  if (isRefusal(answer)) reason ||= 'refusal'
+  // 2026-10-09: enumerate only changed regular output files, excluding copied inputs.
+  const changed = []
+  const visit = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name), relative = path.relative(job.folder, full)
+      if (relative === 'input' || changed.length >= 50) continue
+      if (entry.isDirectory()) visit(full)
+      else if (entry.isFile() && fs.statSync(full).mtimeMs >= Date.parse(job.startedAt)) changed.push(relative)
+    }
+  }
+  try { visit(job.folder) } catch {}
+  fs.writeFileSync(base + '.answer.txt', answer)
+  const result = { ok: !reason, reason, exitCode, answer: answer.slice(0, 4000), providerSession, usage, changed, finishedAt: new Date().toISOString() }
+  // 2026-10-09: publish the result once, atomically, after logging the worker outcome.
+  try { fs.appendFileSync(process.env.AGENT_ROUTER_LOG || path.join(__dirname, '../decisions.jsonl'), JSON.stringify({ at: result.finishedAt, part: 'job', id: job.id, name: job.provider, ms: Date.now() - started, chars: answer.length, exitCode, ok: result.ok, reason, usage }) + '\n') } catch {}
+  fs.writeFileSync(base + '.result.json.tmp', JSON.stringify(result))
+  fs.renameSync(base + '.result.json.tmp', base + '.result.json')
+  if (reason === 'timeout') stop()
+}

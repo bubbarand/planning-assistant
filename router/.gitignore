@@ -1,0 +1,10 @@
+decisions.jsonl
+.claude-plugin/types
+extract/
+state/
+handoffs/
+jobs/
+config.json
+
+# 2026-10-09: runtime job records and worker artifacts.
+jobs/

@@ -1,0 +1,9 @@
+#!/bin/sh
+# 2026-10-17: list handoffs newest first with their goal line. Skip agents files and picked ones. Optional arg: id prefix or word to filter.
+d="$HOME/.claude/mods/agent-router/handoffs"
+ls -t "$d" | grep -v '\.agents\.md$' | grep '\.md$' | while read -r f; do
+  [ -e "$d/${f%.md}.picked" ] && continue
+  g=$(awk '/^## Goal/{getline; print; exit} !/^#/ && NF{print; exit}' "$d/$f" | cut -c1-110)
+  [ -n "$1" ] && ! { echo "$f $g" | grep -qi -- "$1"; } && continue
+  printf '%s | %s | %s\n' "$(date -r "$d/$f" '+%b %d %H:%M')" "$f" "$g"
+done | head -${HANDOFF_N:-5}

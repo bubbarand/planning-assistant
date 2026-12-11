@@ -1,0 +1,1 @@
+{ "name": "agent-router", "version": "0.1.0", "description": "Routes prompts to the best-fit model, keeps an Anthropic usage reserve, and has a second model check Claude's answers" }

@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+const fs = require('fs'), path = require('path'), os = require('os'), { spawnSync } = require('child_process')
+
+// 2026-10-08: delegate task to Gemini (agy CLI) with optional web and files
+const args = process.argv.slice(2)
+let web = false, write = false, dir = process.cwd()
+const pos = []
+// 2026-10-08: reject invalid options and preserve all file arguments after the task.
+let invalid = false
+for (let i = 0; i < args.length; i++) {
+  if (pos.length) pos.push(args[i])
+  else if (args[i] === '--web') web = true
+  else if (args[i] === '--write') write = true
+  else if (args[i] === '--dir') {
+    dir = args[++i]
+    if (!dir || dir.startsWith('--')) {
+      invalid = true
+      break
+    }
+  } else if (args[i].startsWith('-')) {
+    invalid = true
+    break
+  } else pos.push(args[i])
+}
+const [task, ...files] = pos
+if (invalid || !task) {
+  console.error('Usage: ask-gemini [--web] [--write] [--dir DIR] "<task>" [file ...]\nNote: agy reads files only inside DIR.')
+  process.exit(2)
+}
+
+let prompt = task
+if (web) {
+  const header = [
+    // 2026-11-30: headless agy has search_web only (no read-URL tool), so the header no longer names one.
+    'Use ONLY your search_web tool. No shell commands, no curl, no files.',
+    'Prefer primary and official sources. For each fact give the page title, the site domain (for example byu.edu) and the source URL from the search results. If you cannot verify a fact, write UNVERIFIED.',
+  ].join('\n')
+  prompt = `${header}\n\n${task}`
+}
+if (files.length) {
+  prompt += '\n\nRead these files (paths, do not ask for their content):\n' + files.map(f => `- ${path.resolve(f)}`).join('\n')
+}
+
+const agyArgs = write ? ['--mode', 'accept-edits', '--print-timeout', '1500s', '-p', prompt] : ['--print-timeout', '1500s', '-p', prompt]
+const start = Date.now()
+const res = spawnSync('agy', agyArgs, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 25 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 })
+const ms = Date.now() - start
+const answer = (res.stdout || '').trim()
+// 2026-10-08: a signal exit has null status and must remain a failure in the log too.
+const status = res.status
+
+const log = process.env.AGENT_ROUTER_LOG || '~/.claude/mods/agent-router/decisions.jsonl'
+try {
+  fs.mkdirSync(path.dirname(log), { recursive: true })
+  fs.appendFileSync(log, JSON.stringify({ at: new Date().toISOString(), part: 'delegate', name: 'gemini', web, write, ms, chars: answer.length, exitCode: status, files: files.length, task: task.slice(0, 200) }) + '\n')
+} catch {}
+// 2026-11-30: one log per delegate, like ~/.claude/codex-jobs.jsonl, for the weekly Codex/Gemini split.
+try {
+  fs.appendFileSync(path.join(os.homedir(), '.claude/gemini-jobs.jsonl'), JSON.stringify({ ts: new Date().toISOString(), task: task.slice(0, 200), web, files: files.length, exit: status, ms, chars: answer.length }) + '\n')
+} catch {}
+
+if (status !== 0 || !answer) {
+  const err = (res.stderr || (res.error ? res.error.message : '')).slice(-500)
+  console.error(`(gemini failed, exit ${status}) ${err}`.trimEnd())
+  process.exit(1)
+}
+console.log(answer)
